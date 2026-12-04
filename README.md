@@ -1,1 +1,1 @@
-# Kosher Vegan Halal Project and trans communists only
+# Kosher Vegan Halal Project and trans communists commits only

@@ -22,7 +22,7 @@ class Settings:
     output_file: Path = Path(__file__).resolve().parent / "output.json"
     difference_folder: Path = Path(__file__).resolve().parent / "differences"
 
-    # SEP configuration
+    # SEP
     detection_sigma: float = 3.5
     minimum_detection_area: int = 5
 
@@ -128,10 +128,6 @@ def get_observation_time(path: Path, header: dict):
     ).isoformat()
 
 
-# ==========================================
-# 3. IMAGE QUALITY
-# ==========================================
-
 def analyze_quality(image: np.ndarray):
 
     return {
@@ -163,8 +159,6 @@ def detect_sources(image: np.ndarray):
 
     start = time.perf_counter()
 
-    # Reduce resolution before SEP processing.
-    # 5472 x 3648 becomes approximately 1368 x 912.
     scale = 0.25
 
     work = cv2.resize(
@@ -337,10 +331,6 @@ def detect_sources(image: np.ndarray):
     return summary, records
 
 
-# ==========================================
-# 5. IMAGE REGISTRATION
-# ==========================================
-
 def prepare_registration_image(image: np.ndarray):
 
     small = cv2.resize(
@@ -380,7 +370,6 @@ def register_images(previous: np.ndarray, current: np.ndarray):
         previous_small = prepare_registration_image(previous)
         current_small = prepare_registration_image(current)
 
-        # Phase correlation requires matching dimensions.
         if previous_small.shape != current_small.shape:
             print(
                 f"  Registration skipped: dimensions differ "
@@ -399,7 +388,6 @@ def register_images(previous: np.ndarray, current: np.ndarray):
             dtype=np.float32
         )
 
-        # Reject invalid images.
         if not np.all(np.isfinite(previous_small)):
             return None
 
@@ -463,10 +451,6 @@ def register_images(previous: np.ndarray, current: np.ndarray):
         return None
 
 
-# ==========================================
-# 6. SOURCE COMPARISON
-# ==========================================
-
 def compare_sources(
     previous_sources: list,
     current_sources: list,
@@ -516,7 +500,6 @@ def compare_sources(
     if len(matches) < settings.minimum_matches:
         return None
 
-    # Correct global brightness changes between frames.
     flux_ratios = []
 
     for current_index, previous_index in matches:
@@ -603,10 +586,6 @@ def compare_sources(
         "new_sources": new_sources
     }
 
-
-# ==========================================
-# 7. CANDIDATE CLASSIFICATION
-# ==========================================
 
 def classify_candidates(comparison: dict):
 
@@ -796,10 +775,6 @@ def get_image_files():
 
 
 
-# ==========================================
-# 10. JSON OUTPUT
-# ==========================================
-
 def save_results(results: list):
 
     successful = sum(
@@ -852,10 +827,6 @@ def save_results(results: list):
 
     temporary.replace(settings.output_file)
 
-
-# ==========================================
-# 11. PROCESS SINGLE IMAGE
-# ==========================================
 
 def process_image(path: Path):
 
@@ -919,10 +890,6 @@ def process_image(path: Path):
     return result, image, sources
 
 
-# ==========================================
-# 12. MAIN PROCESSING LOOP
-# ==========================================
-
 def process_images():
 
     settings.difference_folder.mkdir(
@@ -936,10 +903,6 @@ def process_images():
 
     previous_frame = None
     previous_sources = None
-
-    print("\n================================")
-    print("ASTRONOMICAL TRANSIENT ANALYSIS")
-    print("================================")
 
     print(
         f"Images found: {len(image_files)}",
@@ -959,8 +922,6 @@ def process_images():
         try:
 
             result, current_frame, current_sources = process_image(path)
-
-            # Compare with previous successful frame.
 
             if previous_frame is not None:
 
@@ -1066,8 +1027,6 @@ def process_images():
                         "reason": "Image registration failed"
                     }
 
-            # Keep only the previous frame in memory.
-
             previous_frame = current_frame
             previous_sources = current_sources
 
@@ -1093,8 +1052,6 @@ def process_images():
                 "error": str(error)
             })
 
-        # Save progress after every image.
-
         save_results(results)
 
         print(
@@ -1105,9 +1062,6 @@ def process_images():
     return results
 
 
-# ==========================================
-# 13. PROGRAM ENTRY
-# ==========================================
 
 def main():
 

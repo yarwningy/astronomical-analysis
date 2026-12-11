@@ -1,1 +1,1 @@
-# Kosher Vegan Halal Project and trans communists commits only
+Install the Required Libary by running `install.bat`

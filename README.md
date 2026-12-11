@@ -7,23 +7,16 @@
  
 - and lastly run `result.py` to prase the JSON file and get potential results
 
-## Flow
-1. Initialize – Load dependencies, settings, and create the image folder.
-
-2. Monitor Folder – Continuously scan the images folder for new or modified images.
-
-3. Check Stability – Make sure an image has finished copying before processing it.
-
-4. Load Image – Read astronomical images (FITS, JPG, PNG, etc.).
-
-5. Detect Sources – Find stars and other bright objects using background subtraction and source detection.
-
-6. Compare Images – Align the current image with the previous one and compare detected stars.
-
-7. Find Candidates – Identify unusually brightened stars or completely new light sources.
-
-8. Confirm Candidates – Track candidates across multiple images to reduce false detections.
-
-9. Save Results – Store detected sources, candidates, and image information in output.json.
-
-10. Repeat – Continue monitoring for new images automatically.
+Flow
+Initialize – Load dependencies, settings, and prepare the required folders.
+Monitor Folder – Find supported astronomical images in the images folder and sort them by time.
+Check Stability – Ensure images are fully copied before processing.
+Load Image – Read the image data and convert it into a format suitable for analysis.
+Detect Sources – Divide large images into tiles, subtract background noise, and detect stars using SEP. Measure their brightness, position, and SNR.
+Compare Images – Align consecutive images and match stars by their positions to identify changes in brightness.
+Find Candidates – Detect stars that suddenly brighten or new light sources that were not previously visible.
+Confirm Candidates – Track potential candidates across multiple images to filter out noise and false detections.
+Save Results – Store detected sources, candidates, and image information in output.json.
+Rank Results – Score candidates based on SNR, brightness increase, shape, and detection type. Rank images by their strongest candidates.
+Export Results – Copy the highest-ranked images into results and save the complete ranking.
+Repeat – Continue until all available images have been processed.

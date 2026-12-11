@@ -1,3 +1,4 @@
+
 import json
 import time
 import traceback
@@ -20,32 +21,34 @@ class Settings:
 
     input_folder: Path = Path(__file__).resolve().parent / "images"
     output_file: Path = Path(__file__).resolve().parent / "output.json"
-    difference_folder: Path = Path(__file__).resolve().parent / "differences"
 
-    # SEP
+    # Source detection
     detection_sigma: float = 3.5
     minimum_detection_area: int = 5
-
-    background_mesh: int = 64
-    background_filter: int = 3
-
-    deblend_thresholds: int = 16
-    deblend_contrast: float = 0.005
-
-    # Source filtering
     minimum_source_snr: float = 5.0
     maximum_axis_ratio: float = 2.5
+    maximum_sources: int = 15000
+
+    # Full-resolution tiled processing
+    tile_size: int = 1024
+    tile_overlap: int = 64
+
+    # Background estimation
+    background_mesh: int = 64
+    background_filter: int = 3
 
     # Image comparison
     matching_radius: float = 4.0
     minimum_matches: int = 10
-
     minimum_brightening: float = 2.0
     minimum_candidate_snr: float = 7.0
 
-    # Performance
+    # Registration
     registration_scale: float = 0.25
-    maximum_sources: int = 15000
+    minimum_registration_response: float = 0.05
+
+    # Candidate verification
+    confirmation_frames: int = 2
 
     image_extensions: tuple = (
         ".fits", ".fit", ".fts",
@@ -53,66 +56,66 @@ class Settings:
         ".bmp", ".tif", ".tiff"
     )
 
+
 settings = Settings()
 
 
+def load_image(path: Path):
 
-def load_image(path):
-    from pathlib import Path
+    if path.suffix.lower() in (".fits", ".fit", ".fts"):
 
-    import numpy as np
-    from astropy.io import fits
-    from PIL import Image, ImageOps
-
-    path = Path(path)
-    suffix = path.suffix.lower()
-
-    if suffix in (".fits", ".fit", ".fts"):
         with fits.open(path, memmap=False) as hdul:
-            image = None
-            header = fits.Header()
 
             for hdu in hdul:
+
                 if hdu.data is not None:
+
                     image = np.asarray(hdu.data, dtype=np.float32)
                     header = hdu.header.copy()
                     break
 
-            if image is None:
-                raise ValueError(f"No image data found in {path.name}")
-
-    elif suffix in (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"):
-        with Image.open(path) as img:
-            img = ImageOps.exif_transpose(img)
-            img = img.convert("L")
-            image = np.asarray(img, dtype=np.float32)
-
-        header = fits.Header()
-        header["FILENAME"] = path.name
-        header["FILETYPE"] = suffix.lstrip(".").upper()
+            else:
+                raise ValueError("No image data found")
 
     else:
-        raise ValueError(f"Unsupported image format: {suffix}")
+
+        from PIL import Image, ImageOps
+
+        with Image.open(path) as img:
+
+            image = np.asarray(
+                ImageOps.exif_transpose(img).convert("L"),
+                dtype=np.float32
+            )
+
+        header = fits.Header()
 
     if image.ndim == 3:
-        image = np.mean(image, axis=0)
+
+        # Convert RGB images to grayscale.
+        if image.shape[-1] in (3, 4):
+            image = cv2.cvtColor(
+                image[..., :3],
+                cv2.COLOR_RGB2GRAY
+            )
+
+        else:
+            image = np.mean(image, axis=0)
 
     if image.ndim != 2:
-        raise ValueError(
-            f"Expected a 2D image, got shape {image.shape}"
-        )
+        raise ValueError(f"Invalid image dimensions: {image.shape}")
 
-    if not np.all(np.isfinite(image)):
-        image = np.nan_to_num(
-            image,
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0
-        )
+    image = np.nan_to_num(
+        image,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0
+    )
 
-    return image, header
+    return np.ascontiguousarray(image), header
 
-def get_observation_time(path: Path, header: dict):
+
+def get_observation_time(path: Path, header):
 
     date_obs = header.get("DATE-OBS")
 
@@ -120,7 +123,8 @@ def get_observation_time(path: Path, header: dict):
 
         try:
             return Time(str(date_obs)).to_datetime().isoformat()
-        except Exception:
+
+        except (ValueError, TypeError):
             pass
 
     return datetime.fromtimestamp(
@@ -128,169 +132,158 @@ def get_observation_time(path: Path, header: dict):
     ).isoformat()
 
 
-def analyze_quality(image: np.ndarray):
-
-    return {
-
-        "width": int(image.shape[1]),
-        "height": int(image.shape[0]),
-
-        "mean": round(float(np.mean(image)), 3),
-
-        "median": round(float(np.median(image)), 3),
-
-        "noise": round(float(np.std(image)), 3),
-
-        "dynamic_range": round(
-            float(np.ptp(image)), 3
-        ),
-
-        "valid": bool(
-            image.size > 100
-            and np.std(image) > 0
-        )
-    }
-
-
-
 def detect_sources(image: np.ndarray):
-
-    print("  Preparing SEP...", flush=True)
 
     start = time.perf_counter()
 
-    scale = 0.25
+    height, width = image.shape
 
-    work = cv2.resize(
-        image,
-        None,
-        fx=scale,
-        fy=scale,
-        interpolation=cv2.INTER_AREA
-    )
+    tile_size = settings.tile_size
+    overlap = settings.tile_overlap
 
-    work = np.ascontiguousarray(
-        work,
-        dtype=np.float32
-    )
-
-    print(
-        f"  SEP working resolution: {work.shape[1]} x {work.shape[0]}",
-        flush=True
-    )
-
-    print("  Estimating background...", flush=True)
-
-    background_start = time.perf_counter()
-
-    background = sep.Background(
-        work,
-        bw=settings.background_mesh,
-        bh=settings.background_mesh,
-        fw=settings.background_filter,
-        fh=settings.background_filter
-    )
-
-    corrected = np.ascontiguousarray(
-        work - background.back(),
-        dtype=np.float32
-    )
-
-    rms = np.ascontiguousarray(
-        background.rms(),
-        dtype=np.float32
-    )
-
-    print(
-        f"  Background completed in "
-        f"{time.perf_counter() - background_start:.2f}s",
-        flush=True
-    )
-
-    print("  Extracting sources...", flush=True)
-
-    extraction_start = time.perf_counter()
-
-    sources = sep.extract(
-        corrected,
-        thresh=settings.detection_sigma,
-        err=rms,
-        minarea=settings.minimum_detection_area,
-        deblend_nthresh=8,
-        deblend_cont=settings.deblend_contrast,
-        clean=True
-    )
-
-    print(
-        f"  SEP extraction completed in "
-        f"{time.perf_counter() - extraction_start:.2f}s",
-        flush=True
+    total_tiles = (
+        (width + tile_size - 1) // tile_size
+        *
+        (height + tile_size - 1) // tile_size
     )
 
     records = []
 
-    for source in sources:
+    print(
+        f"  Full-resolution processing: {width}x{height}",
+        flush=True
+    )
 
-        x_small = float(source["x"])
-        y_small = float(source["y"])
+    print(
+        f"  Processing {total_tiles} overlapping tiles...",
+        flush=True
+    )
 
-        flux = float(source["flux"])
+    tile_number = 0
 
-        if flux <= 0:
-            continue
+    for core_y in range(0, height, tile_size):
 
-        a = float(source["a"])
-        b = float(source["b"])
+        for core_x in range(0, width, tile_size):
 
-        if b <= 0:
-            continue
+            tile_number += 1
 
-        axis_ratio = a / b
+            # Expand each tile to avoid missing border sources.
+            x1 = max(0, core_x - overlap)
+            y1 = max(0, core_y - overlap)
 
-        xi = int(round(x_small))
-        yi = int(round(y_small))
+            x2 = min(width, core_x + tile_size + overlap)
+            y2 = min(height, core_y + tile_size + overlap)
 
-        x1 = max(0, xi - 2)
-        x2 = min(work.shape[1], xi + 3)
+            tile = np.ascontiguousarray(
+                image[y1:y2, x1:x2],
+                dtype=np.float32
+            )
 
-        y1 = max(0, yi - 2)
-        y2 = min(work.shape[0], yi + 3)
+            print(
+                f"  Tile {tile_number}/{total_tiles} "
+                f"({core_x}, {core_y})...",
+                flush=True
+            )
 
-        local_rms = rms[y1:y2, x1:x2]
+            # Estimate local background and noise.
+            background = sep.Background(
+                tile,
+                bw=settings.background_mesh,
+                bh=settings.background_mesh,
+                fw=settings.background_filter,
+                fh=settings.background_filter
+            )
 
-        noise = float(
-            np.sqrt(np.sum(local_rms ** 2))
-        )
+            corrected = np.ascontiguousarray(
+                tile - background.back(),
+                dtype=np.float32
+            )
 
-        snr = flux / noise if noise > 0 else 0.0
+            rms = np.ascontiguousarray(
+                background.rms(),
+                dtype=np.float32
+            )
 
-        if snr < settings.minimum_source_snr:
-            continue
+            # Extract astronomical sources.
+            sources = sep.extract(
+                corrected,
+                thresh=settings.detection_sigma,
+                err=rms,
+                minarea=settings.minimum_detection_area,
+                deblend_nthresh=16,
+                deblend_cont=0.005,
+                clean=True
+            )
 
-        records.append({
+            for source in sources:
 
-            "x": round(x_small / scale, 2),
-            "y": round(y_small / scale, 2),
+                local_x = float(source["x"])
+                local_y = float(source["y"])
 
-            "flux": round(flux, 3),
-            "snr": round(snr, 2),
+                global_x = local_x + x1
+                global_y = local_y + y1
 
-            "fwhm": round(
-                2.355 * np.sqrt(a * b) / scale,
-                2
-            ),
+                # Keep each source in exactly one tile.
+                if not (
+                    core_x <= global_x < min(core_x + tile_size, width)
+                    and
+                    core_y <= global_y < min(core_y + tile_size, height)
+                ):
+                    continue
 
-            "axis_ratio": round(axis_ratio, 2),
+                flux = float(source["flux"])
 
-            "point_like": bool(
-                axis_ratio <= settings.maximum_axis_ratio
-            ),
+                a = float(source["a"])
+                b = float(source["b"])
 
-            "flag": int(source["flag"])
-        })
+                npix = int(source["npix"])
 
+                if flux <= 0 or a <= 0 or b <= 0 or npix <= 0:
+                    continue
+
+                # SEP extract does not provide fluxerr by default.
+                # Estimate the measurement noise from the local RMS.
+                xi = int(np.clip(round(local_x), 0, tile.shape[1] - 1))
+                yi = int(np.clip(round(local_y), 0, tile.shape[0] - 1))
+
+                local_noise = float(rms[yi, xi])
+
+                flux_error = local_noise * np.sqrt(npix)
+
+                if not np.isfinite(flux_error) or flux_error <= 0:
+                    continue
+
+                snr = flux / flux_error
+
+                if snr < settings.minimum_source_snr:
+                    continue
+
+                axis_ratio = a / b
+
+                records.append({
+
+                    "x": round(global_x, 2),
+                    "y": round(global_y, 2),
+
+                    "flux": flux,
+                    "snr": float(snr),
+
+                    "point_like": (
+                        axis_ratio <= settings.maximum_axis_ratio
+                    ),
+
+                    "flag": int(source["flag"])
+                })
+
+            print(
+                f"    Found {len(records)} usable sources "
+                f"({time.perf_counter() - start:.1f}s)",
+                flush=True
+            )
+
+    # Keep the strongest sources.
     records.sort(
-        key=lambda item: item["snr"],
+        key=lambda source: source["snr"],
         reverse=True
     )
 
@@ -298,33 +291,25 @@ def detect_sources(image: np.ndarray):
 
     summary = {
 
-        "detected_sources": len(records),
-
-        "point_sources": sum(
-            item["point_like"] for item in records
-        ),
-
-        "background": round(
-            float(background.globalback), 3
-        ),
-
-        "background_noise": round(
-            float(background.globalrms), 3
-        ),
+        "sources": len(records),
 
         "maximum_snr": round(
-            max(
-                (item["snr"] for item in records),
-                default=0
-            ), 2
+            max((s["snr"] for s in records), default=0), 2
         ),
 
-        "detection_scale": scale
+        "processing_resolution": f"{width}x{height}",
+
+        "tiles_processed": total_tiles
     }
 
     print(
-        f"  Total source detection time: "
+        f"  Full image completed in "
         f"{time.perf_counter() - start:.2f}s",
+        flush=True
+    )
+
+    print(
+        f"  Total detected sources: {len(records)}",
         flush=True
     )
 
@@ -333,24 +318,20 @@ def detect_sources(image: np.ndarray):
 
 def prepare_registration_image(image: np.ndarray):
 
+    scale = settings.registration_scale
+
     small = cv2.resize(
         image,
         None,
-        fx=settings.registration_scale,
-        fy=settings.registration_scale,
+        fx=scale,
+        fy=scale,
         interpolation=cv2.INTER_AREA
     )
 
-    low, high = np.percentile(
-        small,
-        [1, 99]
-    )
+    low, high = np.percentile(small, [1, 99])
 
     if high <= low:
-        return np.zeros(
-            small.shape,
-            dtype=np.float32
-        )
+        return None
 
     normalized = np.clip(
         (small - low) / (high - low),
@@ -358,57 +339,47 @@ def prepare_registration_image(image: np.ndarray):
         1
     )
 
-    return normalized.astype(np.float32)
+    # Reduce large-scale brightness variations.
+    normalized = cv2.GaussianBlur(
+        normalized.astype(np.float32),
+        (0, 0),
+        2
+    )
 
+    return np.ascontiguousarray(
+        normalized,
+        dtype=np.float32
+    )
 
 
 def register_images(previous: np.ndarray, current: np.ndarray):
 
-    print("  Preparing registration images...", flush=True)
+    previous_small = prepare_registration_image(previous)
+    current_small = prepare_registration_image(current)
+
+    if previous_small is None or current_small is None:
+        return None
+
+    if previous_small.shape != current_small.shape:
+        return None
+
+    if np.std(previous_small) < 1e-8:
+        return None
+
+    if np.std(current_small) < 1e-8:
+        return None
 
     try:
-        previous_small = prepare_registration_image(previous)
-        current_small = prepare_registration_image(current)
-
-        if previous_small.shape != current_small.shape:
-            print(
-                f"  Registration skipped: dimensions differ "
-                f"{previous_small.shape} vs {current_small.shape}",
-                flush=True
-            )
-            return None
-
-        previous_small = np.ascontiguousarray(
-            previous_small,
-            dtype=np.float32
-        )
-
-        current_small = np.ascontiguousarray(
-            current_small,
-            dtype=np.float32
-        )
-
-        if not np.all(np.isfinite(previous_small)):
-            return None
-
-        if not np.all(np.isfinite(current_small)):
-            return None
-
-        if np.std(previous_small) < 1e-8:
-            return None
-
-        if np.std(current_small) < 1e-8:
-            return None
-
-        print("  Running phase correlation...", flush=True)
 
         shift, response = cv2.phaseCorrelate(
-            current_small,
-            previous_small
+            previous_small,
+            current_small
         )
 
-        if not np.isfinite(response) or response < 0.05:
-            print("  Registration response too weak.", flush=True)
+        if (
+            not np.isfinite(response)
+            or response < settings.minimum_registration_response
+        ):
             return None
 
         if not np.all(np.isfinite(shift)):
@@ -416,46 +387,16 @@ def register_images(previous: np.ndarray, current: np.ndarray):
 
         scale = settings.registration_scale
 
-        dx = shift[0] / scale
-        dy = shift[1] / scale
-
-        transform = np.array([
-            [1.0, 0.0, dx],
-            [0.0, 1.0, dy]
+        # Transform current coordinates into previous coordinates.
+        return np.array([
+            [1.0, 0.0, -shift[0] / scale],
+            [0.0, 1.0, -shift[1] / scale]
         ], dtype=np.float32)
 
-        print(
-            f"  Registration successful "
-            f"(response={response:.4f})",
-            flush=True
-        )
-
-        return transform
-
-    except cv2.error as error:
-
-        print(
-            f"  OpenCV registration error: {error}",
-            flush=True
-        )
-
+    except cv2.error:
         return None
 
-    except Exception as error:
-
-        print(
-            f"  Registration error: {error}",
-            flush=True
-        )
-
-        return None
-
-
-def compare_sources(
-    previous_sources: list,
-    current_sources: list,
-    transform: np.ndarray
-):
+def compare_sources(previous_sources, current_sources, transform):
 
     if not previous_sources or not current_sources:
         return None
@@ -470,6 +411,7 @@ def compare_sources(
         for s in current_sources
     ], dtype=np.float32)
 
+    # Align current source coordinates with the previous image.
     transformed = current_positions @ transform.T
 
     tree = cKDTree(previous_positions)
@@ -479,58 +421,62 @@ def compare_sources(
         distance_upper_bound=settings.matching_radius
     )
 
-    matches = []
+    # Ensure one-to-one source matching.
+    possible_matches = sorted(
+        (
+            (float(distance), i, int(index))
+            for i, (distance, index) in enumerate(zip(distances, indices))
+            if np.isfinite(distance)
+            and index < len(previous_sources)
+        )
+    )
 
+    matches = []
+    used_current = set()
     used_previous = set()
 
-    for i, (distance, index) in enumerate(
-        zip(distances, indices)
-    ):
+    for distance, current_index, previous_index in possible_matches:
 
         if (
-            np.isfinite(distance)
-            and index < len(previous_sources)
-            and index not in used_previous
+            current_index in used_current
+            or previous_index in used_previous
         ):
+            continue
 
-            matches.append((i, int(index)))
+        matches.append((current_index, previous_index))
 
-            used_previous.add(int(index))
+        used_current.add(current_index)
+        used_previous.add(previous_index)
 
     if len(matches) < settings.minimum_matches:
         return None
 
-    flux_ratios = []
+    # Estimate global brightness changes using the median.
+    flux_ratios = [
 
-    for current_index, previous_index in matches:
+        current_sources[ci]["flux"]
+        / previous_sources[pi]["flux"]
 
-        current_flux = current_sources[current_index]["flux"]
-        previous_flux = previous_sources[previous_index]["flux"]
+        for ci, pi in matches
 
-        if previous_flux > 0 and current_flux > 0:
+        if previous_sources[pi]["flux"] > 0
+    ]
 
-            flux_ratios.append(
-                current_flux / previous_flux
-            )
+    if not flux_ratios:
+        return None
 
-    global_ratio = (
-        float(np.median(flux_ratios))
-        if flux_ratios else 1.0
-    )
+    global_ratio = float(np.median(flux_ratios))
 
-    if global_ratio <= 0:
-        global_ratio = 1.0
+    if not np.isfinite(global_ratio) or global_ratio <= 0:
+        return None
 
-    brightened = []
+    candidates = []
 
-    matched_current = set()
+    # Find previously detected stars that suddenly brighten.
+    for ci, pi in matches:
 
-    for current_index, previous_index in matches:
-
-        current = current_sources[current_index]
-        previous = previous_sources[previous_index]
-
-        matched_current.add(current_index)
+        current = current_sources[ci]
+        previous = previous_sources[pi]
 
         relative_change = (
             current["flux"]
@@ -544,242 +490,186 @@ def compare_sources(
             and current["point_like"]
         ):
 
-            brightened.append({
+            candidates.append({
 
-                "x": current["x"],
-                "y": current["y"],
+                "type": "brightened_star",
 
-                "previous_flux": previous["flux"],
-                "current_flux": current["flux"],
+                "x": round(current["x"], 1),
+                "y": round(current["y"], 1),
 
-                "previous_snr": previous["snr"],
-                "current_snr": current["snr"],
+                "snr": round(current["snr"], 1),
 
-                "relative_brightening": round(
-                    relative_change, 3
-                )
+                "brightening": round(relative_change, 2)
             })
 
-    new_sources = [
+    # Find sources that were not detected in the previous image.
+    for index, current in enumerate(current_sources):
 
-        source
-
-        for i, source in enumerate(current_sources)
+        if index in used_current:
+            continue
 
         if (
-            i not in matched_current
-            and source["snr"] >= settings.minimum_candidate_snr
-            and source["point_like"]
-        )
-    ]
+            current["snr"] >= settings.minimum_candidate_snr
+            and current["point_like"]
+        ):
+
+            candidates.append({
+
+                "type": "new_source",
+
+                "x": round(current["x"], 1),
+                "y": round(current["y"], 1),
+
+                "snr": round(current["snr"], 1),
+
+                "brightening": None
+            })
 
     return {
 
         "matched_sources": len(matches),
 
-        "global_flux_ratio": round(
-            global_ratio, 4
-        ),
+        "global_flux_ratio": round(global_ratio, 3),
 
-        "brightened_sources": brightened,
-
-        "new_sources": new_sources
+        "candidates": candidates
     }
 
 
-def classify_candidates(comparison: dict):
-
-    candidates = []
-
-    if not comparison:
-        return candidates
-
-    for source in comparison["brightened_sources"]:
-
-        score = 0
-        reasons = []
-
-        if source["relative_brightening"] >= 2.0:
-            score += 3
-            reasons.append("Significant brightening")
-
-        if source["relative_brightening"] >= 4.0:
-            score += 2
-            reasons.append("Very strong brightening")
-
-        if source["current_snr"] >= 10:
-            score += 2
-            reasons.append("Strong signal")
-
-        if source["current_snr"] >= 20:
-            score += 1
-            reasons.append("Very high signal")
-
-        candidates.append({
-
-            "type": "brightened_star",
-
-            "source": source,
-
-            "score": score,
-
-            "classification": (
-                "high_priority"
-                if score >= 6
-                else "possible_transient"
-            ),
-
-            "reasons": reasons
-        })
-
-    for source in comparison["new_sources"]:
-
-        score = 2
-
-        if source["snr"] >= 15:
-            score += 2
-
-        candidates.append({
-
-            "type": "new_source",
-
-            "source": source,
-
-            "score": score,
-
-            "classification": "possible_transient",
-
-            "reasons": [
-                "Previously unmatched point source"
-            ]
-        })
-
-    candidates.sort(
-        key=lambda item: item["score"],
-        reverse=True
-    )
-
-    return candidates
-
-def create_difference_image(
-    previous: np.ndarray,
-    current: np.ndarray,
-    transform: np.ndarray,
-    filename: str
+def update_candidate_tracks(
+    tracks,
+    candidates,
+    transform,
+    frame_number
 ):
 
-    height, width = previous.shape
+    # Move existing tracks into the current image coordinates.
+    inverse = cv2.invertAffineTransform(transform)
 
-    aligned = cv2.warpAffine(
-        current,
-        transform,
-        (width, height),
-        flags=cv2.INTER_LINEAR
-    )
+    for track in tracks:
 
-    difference = aligned - previous
+        position = np.array([
+            track["x"],
+            track["y"],
+            1.0
+        ])
 
-    difference = np.maximum(
-        difference,
-        0
-    )
+        current_position = inverse @ position
 
-    display = np.log1p(difference)
+        track["x"] = float(current_position[0])
+        track["y"] = float(current_position[1])
 
-    maximum = float(np.max(display))
+    # Match new candidates against existing tracks.
+    for candidate in candidates:
 
-    if maximum <= 0:
-        return None
+        position = np.array([
+            candidate["x"],
+            candidate["y"]
+        ])
 
-    display = (
-        display / maximum * 255
-    ).astype(np.uint8)
+        existing = next(
+            (
+                track for track in tracks
 
-    path = (
-        settings.difference_folder
-        / f"{Path(filename).stem}_difference.png"
-    )
+                if np.linalg.norm(
+                    position - np.array([
+                        track["x"],
+                        track["y"]
+                    ])
+                ) <= settings.matching_radius
+            ),
+            None
+        )
 
-    if not cv2.imwrite(str(path), display):
-        return None
+        if existing is None:
 
-    return path.name
+            tracks.append({
 
+                "x": candidate["x"],
+                "y": candidate["y"],
 
+                "type": candidate["type"],
+
+                "snr": candidate["snr"],
+                "brightening": candidate["brightening"],
+
+                "hits": 1,
+
+                "first_frame": frame_number,
+                "last_frame": frame_number
+            })
+
+        else:
+
+            # Count at most one detection per frame.
+            if existing["last_frame"] != frame_number:
+
+                existing["hits"] += 1
+                existing["last_frame"] = frame_number
+
+            existing["snr"] = max(
+                existing["snr"],
+                candidate["snr"]
+            )
+
+            if candidate["brightening"] is not None:
+
+                existing["brightening"] = candidate["brightening"]
+
+    # Remove candidates not detected in consecutive frames.
+    tracks[:] = [
+        track for track in tracks
+        if frame_number - track["last_frame"] < 2
+    ]
+
+    confirmed = []
+
+    for track in tracks:
+
+        if track["hits"] >= settings.confirmation_frames:
+
+            confirmed.append({
+
+                "type": track["type"],
+
+                "x": round(track["x"], 1),
+                "y": round(track["y"], 1),
+
+                "snr": round(track["snr"], 1),
+
+                "brightening": track["brightening"],
+
+                "detections": track["hits"],
+
+                "status": "repeated_transient_candidate"
+            })
+
+    return confirmed
 
 
 def get_image_files():
 
     if not settings.input_folder.is_dir():
+        raise FileNotFoundError(settings.input_folder)
 
-        raise FileNotFoundError(
-            f"[images] Directory not found: {settings.input_folder}"
-        )
+    files = [
 
-    print("\n[images] Searching for astronomical images...", flush=True)
+        path for path in settings.input_folder.rglob("*")
 
-    files = []
+        if path.is_file()
+        and path.suffix.lower() in settings.image_extensions
+    ]
 
-    for image_path in settings.input_folder.rglob("*"):
-
-        if not image_path.is_file():
-            continue
-
-        if image_path.suffix.lower() not in settings.image_extensions:
-            continue
-
-        files.append(image_path)
-
-    if not files:
-
-        print("[images] No supported images found.", flush=True)
-
-        print(
-            "[images] Expected folder:",
-            settings.input_folder,
-            flush=True
-        )
-
-        print(
-            "[images] Supported extensions:",
-            ", ".join(settings.image_extensions),
-            flush=True
-        )
-
-        return []
-
-    files.sort(
+    return sorted(
+        files,
         key=lambda path: path.stat().st_mtime
     )
 
-    print(
-        f"[images] Found {len(files)} images.",
-        flush=True
-    )
 
-    for image_path in files[:5]:
-
-        print(
-            f"  -> {image_path.relative_to(settings.input_folder)}",
-            flush=True
-        )
-
-    if len(files) > 5:
-
-        print(
-            f"  -> ... and {len(files) - 5} more",
-            flush=True
-        )
-
-    return files
-
-
-
-def save_results(results: list):
+def save_results(results):
 
     successful = sum(
-        item["processing_status"] == "successful"
-        for item in results
+        result["status"] == "successful"
+        for result in results
     )
 
     failed = len(results) - successful
@@ -792,20 +682,13 @@ def save_results(results: list):
 
         "total_images": len(results),
 
-        "successfully_analysed": successful,
+        "successful": successful,
 
-        "failed_images": failed,
+        "failed": failed,
 
-        "confirmed_novae": 0,
-
-        "candidates_found": sum(
-            len(
-                item.get("transient_analysis", {}).get(
-                    "candidates", []
-                )
-            )
-            for item in results
-            if item.get("transient_analysis")
+        "candidate_count": sum(
+            len(result.get("candidates", []))
+            for result in results
         ),
 
         "images": results
@@ -813,89 +696,19 @@ def save_results(results: list):
 
     temporary = settings.output_file.with_suffix(".tmp")
 
-    with temporary.open(
-        "w",
-        encoding="utf-8"
-    ) as file:
+    with temporary.open("w", encoding="utf-8") as file:
 
         json.dump(
             output,
             file,
-            indent=4,
+            indent=2,
             allow_nan=False
         )
 
     temporary.replace(settings.output_file)
 
 
-def process_image(path: Path):
-
-    print(f"\nProcessing: {path.name}", flush=True)
-
-    start = time.perf_counter()
-
-    image, header = load_image(path)
-
-    print(
-        f"  Resolution: {image.shape[1]} x {image.shape[0]}",
-        flush=True
-    )
-
-    quality = analyze_quality(image)
-
-    if not quality["valid"]:
-        raise ValueError("Invalid image")
-
-    summary, sources = detect_sources(image)
-
-    result = {
-
-        "filename": path.name,
-
-        "timestamp": get_observation_time(
-            path,
-            header
-        ),
-
-        "processing_status": "successful",
-
-        "image_quality": quality,
-
-        "observation_metadata": {
-
-            "exposure_time": header.get("EXPTIME"),
-
-            "filter": header.get("FILTER"),
-
-            "telescope": header.get("TELESCOP"),
-
-            "object": header.get("OBJECT")
-        },
-
-        "source_analysis": summary,
-
-        "transient_analysis": None
-    }
-
-    print(
-        f"  Sources: {summary['detected_sources']}",
-        flush=True
-    )
-
-    print(
-        f"  Processing time: {time.perf_counter() - start:.2f}s",
-        flush=True
-    )
-
-    return result, image, sources
-
-
 def process_images():
-
-    settings.difference_folder.mkdir(
-        parents=True,
-        exist_ok=True
-    )
 
     image_files = get_image_files()
 
@@ -904,168 +717,150 @@ def process_images():
     previous_frame = None
     previous_sources = None
 
-    print(
-        f"Images found: {len(image_files)}",
-        flush=True
-    )
+    tracks = []
 
-    for number, path in enumerate(
-        image_files,
-        start=1
-    ):
+    print(f"\nFound {len(image_files)} images.\n", flush=True)
+
+    for number, path in enumerate(image_files, start=1):
+
+        start = time.perf_counter()
 
         print(
-            f"\n[{number}/{len(image_files)}]",
+            f"[{number}/{len(image_files)}] {path.name}",
             flush=True
         )
 
         try:
 
-            result, current_frame, current_sources = process_image(path)
+            print("  Loading image...", flush=True)
 
+            image, header = load_image(path)
+
+            if image.size < 100 or np.std(image) == 0:
+                raise ValueError("Invalid image")
+
+            print("  Detecting sources...", flush=True)
+
+            summary, sources = detect_sources(image)
+
+            result = {
+
+                "filename": path.name,
+
+                "timestamp": get_observation_time(path, header),
+
+                "status": "successful",
+
+                "resolution": summary["processing_resolution"],
+
+                "sources": summary["sources"],
+
+                "maximum_snr": summary["maximum_snr"],
+
+                "candidates": []
+            }
+
+            # Compare against the previous successful frame.
             if previous_frame is not None:
 
-                print(
-                    "  Registering images...",
-                    flush=True
-                )
+                print("  Registering images...", flush=True)
 
                 transform = register_images(
                     previous_frame,
-                    current_frame
+                    image
                 )
 
                 if transform is not None:
 
-                    print(
-                        "  Comparing astronomical sources...",
-                        flush=True
-                    )
+                    print("  Comparing sources...", flush=True)
 
                     comparison = compare_sources(
                         previous_sources,
-                        current_sources,
+                        sources,
                         transform
                     )
 
                     if comparison is not None:
 
-                        candidates = classify_candidates(
-                            comparison
-                        )
-
-                        difference_file = create_difference_image(
-                            previous_frame,
-                            current_frame,
+                        confirmed = update_candidate_tracks(
+                            tracks,
+                            comparison["candidates"],
                             transform,
-                            path.name
+                            number
                         )
 
-                        result["transient_analysis"] = {
+                        result["matched_sources"] = (
+                            comparison["matched_sources"]
+                        )
 
-                            "comparable": True,
-
-                            "matched_sources": comparison[
-                                "matched_sources"
-                            ],
-
-                            "global_flux_ratio": comparison[
-                                "global_flux_ratio"
-                            ],
-
-                            "brightened_source_count": len(
-                                comparison["brightened_sources"]
-                            ),
-
-                            "new_source_count": len(
-                                comparison["new_sources"]
-                            ),
-
-                            "candidates": candidates,
-
-                            "difference_image": difference_file
-                        }
+                        result["candidates"] = confirmed
 
                         print(
-                            "  Brightened:",
-                            len(comparison["brightened_sources"]),
+                            f"  Matched: {comparison['matched_sources']} | "
+                            f"New detections: {len(comparison['candidates'])} | "
+                            f"Confirmed: {len(confirmed)}",
                             flush=True
                         )
-
-                        print(
-                            "  New sources:",
-                            len(comparison["new_sources"]),
-                            flush=True
-                        )
-
-                        print(
-                            "  Candidates:",
-                            len(candidates),
-                            flush=True
-                        )
-
-                        for candidate in candidates:
-
-                            print(
-                                f"  [{candidate['classification']}] "
-                                f"{candidate['type']} "
-                                f"Score: {candidate['score']}",
-                                flush=True
-                            )
 
                     else:
 
-                        result["transient_analysis"] = {
-                            "comparable": False,
-                            "reason": "Insufficient matching sources"
-                        }
+                        tracks.clear()
+
+                        result["comparison"] = "insufficient_matches"
 
                 else:
 
-                    result["transient_analysis"] = {
-                        "comparable": False,
-                        "reason": "Image registration failed"
-                    }
+                    tracks.clear()
 
-            previous_frame = current_frame
-            previous_sources = current_sources
+                    result["comparison"] = "registration_failed"
 
-            results.append(result)
+            previous_frame = image
+            previous_sources = sources
 
         except Exception as error:
 
             print(
-                f"\nERROR: {path.name}",
+                f"  ERROR: {error}",
                 flush=True
             )
 
             traceback.print_exc()
 
-            results.append({
+            result = {
 
                 "filename": path.name,
 
                 "timestamp": datetime.now().isoformat(),
 
-                "processing_status": "failed",
+                "status": "failed",
 
-                "error": str(error)
-            })
+                "error": str(error),
 
+                "candidates": []
+            }
+
+            previous_frame = None
+            previous_sources = None
+
+            tracks.clear()
+
+        results.append(result)
+
+        # Save after every image.
         save_results(results)
 
         print(
-            f"  Progress saved: {number}/{len(image_files)}",
+            f"  Sources: {result.get('sources', 0)} | "
+            f"Time: {time.perf_counter() - start:.2f}s",
             flush=True
         )
 
     return results
 
 
-
 def main():
 
-    print("\nStarting astronomical analysis...")
+    print("\nBegin\n", flush=True)
 
     start = time.perf_counter()
 
@@ -1073,67 +868,39 @@ def main():
 
         results = process_images()
 
-        print("Finished\n")
-
-        print("Images:", len(results))
-
-        print(
-            "Successful:",
-            sum(
-                item["processing_status"] == "successful"
-                for item in results
-            )
+        successful = sum(
+            result["status"] == "successful"
+            for result in results
         )
 
-        print(
-            "Failed:",
-            sum(
-                item["processing_status"] == "failed"
-                for item in results
-            )
-        )
+        failed = len(results) - successful
 
         candidates = [
-
             candidate
 
-            for item in results
+            for result in results
 
-            if item.get("transient_analysis")
-
-            for candidate in item["transient_analysis"].get(
-                "candidates", []
-            )
+            for candidate in result.get("candidates", [])
         ]
 
-        print(
-            "Potential transient candidates:",
-            len(candidates)
-        )
+        print("\nFinished.")
+
+        print(f"Images: {len(results)}")
+        print(f"Successful: {successful}")
+        print(f"Failed: {failed}")
+        print(f"Transient candidates: {len(candidates)}")
 
         print(
-            "Total runtime:",
-            round(time.perf_counter() - start, 2),
-            "seconds"
+            f"Runtime: {time.perf_counter() - start:.2f}s"
         )
 
-        print(
-            "JSON:",
-            settings.output_file
-        )
-
-        print(
-            "Differences:",
-            settings.difference_folder
-        )
+        print(f"JSON: {settings.output_file}")
 
     except Exception:
 
         print("\nFATAL ERROR:")
-
         traceback.print_exc()
 
 
 if __name__ == "__main__":
-
     main()
